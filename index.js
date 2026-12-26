@@ -61,6 +61,7 @@
 // -----------------------------------------------------------------------------
 require('dotenv').config();
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -71,7 +72,7 @@ const {
 } = require('@discordjs/voice');
 const { Recorder } = require('./record');
 
-const VERSION = 'v6.3-lemo-stage';
+const VERSION = 'v6.4-relay-proof';
 
 // ── Config ───────────────────────────────────────────────────────────────────
 const RELAY_BASE = process.env.RELAY_URL || 'wss://mdwnh-presence.yosefbore3y.workers.dev';
@@ -126,8 +127,26 @@ const state = {
 };
 
 // ── Health check (Render needs a bound port) + keep-alive ─────────────────────
+// …and the bot's word to the relay. A relay socket that says it is the bot brings a one-time
+// word; the relay asks THIS address, over https, whether the bot has just given that word
+// out. So nobody else can speak as the bot, and there is no shared secret to set up.
+// (The site's side: MdwnhCafe/presence-server/src/identity.js → botProofOk.)
+const relayWords = new Map();        // word → when it stops being good
+function relayWord() {
+    const now = Date.now(), w = crypto.randomBytes(16).toString('hex');
+    for (const [k, t] of relayWords) if (t < now) relayWords.delete(k);
+    relayWords.set(w, now + 60000);
+    return w;
+}
 http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    const ask = /^\/relay-proof\?w=([0-9a-f]{32})$/.exec(req.url || '');
+    if (ask) {
+        const good = (relayWords.get(ask[1]) || 0) > Date.now();
+        relayWords.delete(ask[1]);
+        res.end(good ? 'yes ' + ask[1] : 'no');
+        return;
+    }
     const rec = state.rec && state.rec.live ? ` — recording ${clock(Date.now() - state.rec.t0)}` : '';
     res.end(`MdwnhBot ${VERSION} alive — voice: ${state.channelName || 'idle'}${rec} — chat logs ${state.chatOn ? 'on' : 'OFF'}`);
 }).listen(process.env.PORT || 3000);
@@ -145,7 +164,7 @@ function relayOpen(lobby) {
     const r = relays[lobby] || (relays[lobby] = { ws: null, retry: null, want: true });
     r.want = true;
     if (r.ws && (r.ws.readyState === WebSocket.OPEN || r.ws.readyState === WebSocket.CONNECTING)) return;
-    const url = `${RELAY_BASE}/lobby/${encodeURIComponent(lobby)}?uid=${RELAY_UID}`;
+    const url = `${RELAY_BASE}/lobby/${encodeURIComponent(lobby)}?uid=${RELAY_UID}&b=${relayWord()}`;
     let ws;
     try { ws = new WebSocket(url); } catch (err) { scheduleRelayRetry(lobby); return; }
     r.ws = ws;
